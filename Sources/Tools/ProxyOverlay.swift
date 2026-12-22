@@ -151,6 +151,10 @@ struct ProxyOverlay {
                     SplitLaneLog.error("helper", "Could not restore system proxy: \(error.localizedDescription)")
                 }
             }
+            if requestedStop && wasReady {
+                protection?.returnToSystem()
+                stopProxyAfterRestore(request, state: state)
+            }
             protection?.stop(keepingFilter: keepFilter)
             try? FileManager.default.removeItem(at: state)
             if timeZoneStarted {
@@ -205,7 +209,10 @@ struct ProxyOverlay {
                             try SystemTimeZoneCommand.run(["begin", timeZone])
                             SplitLaneLog.info("helper", "Applied system timeZone=\(timeZone)")
                         }
-                        if !wasReady { try protection?.armFallback() }
+                        if !wasReady {
+                            try protection?.transitionExistingConnections()
+                            try protection?.armFallback()
+                        }
                         wasReady = true
                         try Data().write(to: ready)
                         SplitLaneLog.notice("helper", "Routing ready regular=[\(regularServices.joined(separator: ","))] vpn=[\(vpnServices.joined(separator: ","))] fds=\(SplitLaneLog.openFDCount()) \(protection?.diagnosticSummary ?? "capture=off")")
@@ -293,6 +300,37 @@ struct ProxyOverlay {
             let key = "State:/Network/Global/\(family)" as CFString
             return (SCDynamicStoreCopyValue(store, key) as? [String: Any])?["PrimaryService"] as? String
         }).sorted()
+    }
+
+    private static func stopProxyAfterRestore(_ request: ProxyOverlayRequest, state: URL) {
+        // A successful write to SystemConfiguration can precede publication.
+        // Keep the listener alive until both local proxy entries disappear.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any],
+              ProxyOverlaySettings.usesLocalProxy(settings, port: request.port) {
+            guard ContinuousClock.now < deadline else {
+                SplitLaneLog.warning("helper", "Timed out waiting for system proxy restoration")
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        let marker = state.appendingPathComponent(ProxyOverlaySettings.stopProxyMarker)
+        do {
+            try Data().write(to: marker, options: .atomic)
+        } catch {
+            SplitLaneLog.warning("helper", "Could not signal local proxy shutdown")
+            return
+        }
+        // The PID is supplied by the app. Never send a privileged signal to it.
+        let closing = ContinuousClock.now + .seconds(2)
+        while kill(request.proxyPID, 0) == 0 {
+            guard ContinuousClock.now < closing else {
+                SplitLaneLog.warning("helper", "Timed out waiting for local proxy shutdown")
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        SplitLaneLog.info("helper", "Local proxy closed before capture shutdown")
     }
 
     private static func effective(_ port: UInt16) -> Bool {

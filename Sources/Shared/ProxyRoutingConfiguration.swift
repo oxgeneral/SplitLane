@@ -8,6 +8,14 @@ struct ProxyRoutingConfiguration: Sendable {
     let data: Data
     let packetRules: [PacketRoutingRule]
 
+    static func checkOwnerLookup(engine: URL) throws {
+        let output = try runCommand(engine.path, ["check-owner"])
+        guard output.trimmingCharacters(in: .whitespacesAndNewlines) == "owner-ok" else {
+            throw TunConfiguration.failure("SplitLane не может определить, какое приложение открыло соединение. Правила не включены, настройки сети сохранены.")
+        }
+        SplitLaneLog.info("session", "Proxy TCP and UDP owner checks passed")
+    }
+
     static func make(rules apps: [AppRule]) throws -> ProxyRoutingConfiguration {
         guard !apps.isEmpty else { throw TunConfiguration.failure("Сначала добавь хотя бы одно правило.") }
         var outbounds: [[String: Any]] = [["type": "direct", "tag": "system"]]
@@ -70,7 +78,15 @@ struct ProxyRoutingConfiguration: Sendable {
                 let relayID = UUID()
                 let user = relayID.uuidString
                 relayUsers.append(["username": user, "password": user])
-                packetRules.append(PacketRoutingRule(path: path, blockUDP: app.blocksUDPInProxyMode, relayID: relayID))
+                let existingInterface: String?
+                switch app.route.kind {
+                case .direct: existingInterface = app.route.target
+                case .vpn: existingInterface = vpnInterface(profileID: app.route.target)
+                case .vpnApp: existingInterface = vpnApplicationInterface(bundleID: app.route.target)
+                default: existingInterface = nil
+                }
+                packetRules.append(PacketRoutingRule(path: path, blockUDP: app.blocksUDPInProxyMode,
+                                                     relayID: relayID, existingInterface: existingInterface))
                 rules.append(["inbound": PacketRoutingConfiguration.relayTag, "auth_user": user,
                               "action": "route", "outbound": tag])
             } else if app.blocksUDPInProxyMode {

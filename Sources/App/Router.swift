@@ -244,7 +244,14 @@ final class Router: ObservableObject {
             }
             do {
                 let configuration = try await Task.detached(priority: .userInitiated) { () -> LocalRoutingConfiguration in
-                    if useProxy { return .proxy(try ProxyRoutingConfiguration.make(rules: savedRules)) }
+                    if useProxy {
+                        let proxy = try ProxyRoutingConfiguration.make(rules: savedRules)
+                        guard let engine = Bundle.main.url(forAuxiliaryExecutable: "sing-box") else {
+                            throw TunConfiguration.failure("В сборке отсутствует сетевой движок.")
+                        }
+                        try ProxyRoutingConfiguration.checkOwnerLookup(engine: engine)
+                        return .proxy(proxy)
+                    }
                     return .tun(try TunConfiguration.make(rules: savedRules))
                 }.value
                 if case .proxy = configuration,

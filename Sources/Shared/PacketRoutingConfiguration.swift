@@ -5,6 +5,7 @@ struct PacketRoutingRule: Codable, Equatable, Sendable {
     let path: String
     let blockUDP: Bool
     let relayID: UUID?
+    var existingInterface: String? = nil
 }
 
 struct PacketBypassEndpoint: Hashable, Comparable, Sendable {
@@ -81,6 +82,19 @@ enum PacketRoutingConfiguration {
             }
         }
 
+        rules += unknownOwnerRules()
+        rules.append(["action": "route", "outbound": "original-scope"])
+        return try JSONSerialization.data(withJSONObject: [
+            "log": ["level": "warn", "timestamp": true],
+            "inbounds": [["type": "tun", "tag": "packet-capture", "address": ["\(ipv4)/30", "\(ipv6)/126"],
+                          "mtu": 1400, "stack": "gvisor", "auto_route": false, "dns_mode": "disabled"]],
+            "outbounds": outbounds,
+            "route": ["rules": rules, "final": "original-scope"]
+        ], options: [.sortedKeys])
+    }
+
+    static func unknownOwnerRules() -> [[String: Any]] {
+        var rules: [[String: Any]] = []
         // An unattributed packet or unresolved WebKit Networking flow could belong to any group.
         rules.append(["type": "logical", "mode": "and", "rules": [
             ["network": "udp"], ["process_path_regex": ".+", "invert": true]
@@ -95,14 +109,17 @@ enum PacketRoutingConfiguration {
                       "process_path_regex": webKitNetworkingPattern,
                       "action": "reject"])
 
-        rules.append(["action": "route", "outbound": "original-scope"])
-        return try JSONSerialization.data(withJSONObject: [
-            "log": ["level": "warn", "timestamp": true],
-            "inbounds": [["type": "tun", "tag": "packet-capture", "address": ["\(ipv4)/30", "\(ipv6)/126"],
-                          "mtu": 1400, "stack": "gvisor", "auto_route": false, "dns_mode": "disabled"]],
-            "outbounds": outbounds,
-            "route": ["rules": rules, "final": "original-scope"]
-        ], options: [.sortedKeys])
+        return rules
+    }
+
+    // At an explicit stop, new traffic must follow macOS immediately. Keep
+    // only delivery of the local TCP stack's last replies to existing clients.
+    static func shutdownFilter(interface: String) -> String {
+        var rules = "table <splitlane_local_addresses> const { self }\n"
+        for (family, loopback) in [("inet", "127.0.0.1"), ("inet6", "::1")] {
+            rules += "pass in quick on \(interface) route-to (lo0 \(loopback)) \(family) proto tcp from any to <splitlane_local_addresses> flags any no state label \"splitlane-return\"\n"
+        }
+        return rules
     }
 
     static func filter(
@@ -111,7 +128,8 @@ enum PacketRoutingConfiguration {
         capturesTCP: Bool,
         tcpCaptureInterfacesV4: [String] = ["! lo0"],
         tcpCaptureInterfacesV6: [String] = ["! lo0"],
-        bypassEndpoints: [PacketBypassEndpoint] = []
+        bypassEndpoints: [PacketBypassEndpoint] = [],
+        transitions: [ConnectionTransition] = []
     ) -> String {
         var rules = """
             table <splitlane_webrtc_exempt4> const { 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 }
@@ -133,26 +151,34 @@ enum PacketRoutingConfiguration {
             }
             let redirect = "route-to (\(interface) \(peer)) \(family)"
             let captureAllTCP = tcpTargets == ["! lo0"]
+            // PF evaluates route-to packets again on the TUN interface.
+            rules += "pass out quick on \(interface) \(family) proto udp tagged splitlane_udp no state\n"
+            rules += "pass in quick on \(interface) route-to (lo0 \(loopback)) \(family) proto udp from any to <splitlane_local_addresses> no state\n"
+            if capturesTCP {
+                // PF re-evaluates route-to packets on the capture TUN interface.
+                rules += "pass out quick on \(interface) \(family) proto tcp no state\n"
+                // Loopback delivery satisfies macOS's receive-interface check across VPN and physical interfaces.
+                rules += "pass in quick on \(interface) route-to (lo0 \(loopback)) \(family) proto tcp from any to <splitlane_local_addresses> no state\n"
+                for flow in transitions where flow.family == family {
+                    rules += flow.rules(redirect: redirect)
+                }
+            }
             for endpoint in sortedBypass where endpoint.family == family {
                 if endpoint.proto == "tcp" && (!capturesTCP || !captureAllTCP) { continue }
                 let portClause = endpoint.port.map { " port \($0)" } ?? ""
                 rules += "pass out quick on ! lo0 \(family) proto \(endpoint.proto) from any to \(endpoint.address)\(portClause) user = \(owner) no state\n"
             }
             if capturesTCP {
-                // PF re-evaluates route-to packets on the capture TUN interface.
-                rules += "pass out quick on \(interface) \(family) proto tcp no state\n"
-                // Loopback delivery satisfies macOS's receive-interface check across VPN and physical interfaces.
-                rules += "pass in quick on \(interface) route-to (lo0 \(loopback)) \(family) proto tcp from any to <splitlane_local_addresses> no state\n"
                 // Capture new TCP connections. When a VPN tunnel is the default route for this family,
                 // capture on active tunnel interfaces only so VPN tunnel providers (NEPacketTunnelProvider)
                 // can reach their upstream servers on the underlying physical interface without NECP lo0 drops.
                 for target in tcpTargets {
                     rules += "pass out quick on \(target) \(redirect) proto tcp from any to ! <\(exempt)> user = \(owner) flags S/SA keep state (if-bound)\n"
+                    // A local SYN without socket credentials would miss the owner rule and use
+                    // the default exit. Drop this attempt so TCP can retry with a known owner.
+                    rules += "block drop out quick on \(target) \(family) proto tcp from <splitlane_local_addresses> to ! <\(exempt)> user = unknown flags S/SA label \"splitlane-no-uid\"\n"
                 }
             }
-            // PF evaluates route-to packets again on the TUN interface.
-            rules += "pass out quick on \(interface) \(family) proto udp tagged splitlane_udp no state\n"
-            rules += "pass in quick on \(interface) route-to (lo0 \(loopback)) \(family) proto udp from any to <splitlane_local_addresses> no state\n"
             rules += "pass out quick on ! lo0 \(redirect) proto udp from any to ! <\(exempt)> user = \(owner) tag splitlane_udp no state\n"
         }
         return rules

@@ -2,6 +2,7 @@ import Foundation
 
 enum ProxyOverlaySettings {
     static let port: UInt16 = 39878
+    static let stopProxyMarker = "stop-proxy"
     static let lock = "/var/run/local.splitlane.lock"
     static let proxyJournal = URL(fileURLWithPath: "/var/db/local.splitlane.proxy-restore.plist")
     static let packetJournal = URL(fileURLWithPath: "/var/db/local.splitlane.pf-token")
@@ -26,6 +27,14 @@ enum ProxyOverlaySettings {
             settings[$0 + "Enable"] as? Int == 1 && settings[$0 + "Proxy"] as? String == "127.0.0.1" &&
                 settings[$0 + "Port"] as? Int == Int(port)
         } && !otherFlags.contains { (settings[$0] as? Int ?? 0) != 0 }
+    }
+
+    // configd may publish the two schemes separately during restoration.
+    static func usesLocalProxy(_ settings: [String: Any], port: UInt16) -> Bool {
+        schemes.contains {
+            settings[$0 + "Enable"] as? Int == 1 && settings[$0 + "Proxy"] as? String == "127.0.0.1" &&
+                settings[$0 + "Port"] as? Int == Int(port)
+        }
     }
 
     static func baseline(_ settings: [String: Any], state: [String: Any], port: UInt16) -> [String: Any]? {

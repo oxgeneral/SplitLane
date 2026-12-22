@@ -20,6 +20,8 @@ chmod -R u+w "$stage/sing-box"
 /usr/bin/patch -F 0 -p1 -d "$stage/sing-box" < Sources/Engine/darwin-udp-owner.patch
 /usr/bin/patch -F 0 -p1 -d "$stage/sing-box" < Sources/Engine/darwin-udp-scope.patch
 /usr/bin/patch -F 0 -p1 -d "$stage/sing-box" < Sources/Engine/darwin-dns.patch
+cp Sources/Engine/socket_owner_darwin.go "$stage/sing-box/common/process/splitlane_socket_owner_darwin.go"
+cp Sources/Engine/check_owner_darwin.go "$stage/sing-box/cmd/sing-box/splitlane_check_owner_darwin.go"
 cp Tests/DarwinUDPOwner_test.go "$stage/sing-box/common/process/"
 cp Tests/DarwinDNS_test.go "$stage/sing-box/dns/transport/local/systemconfig/"
 cp Sources/Engine/udp_owner_guard.go Tests/UDPOwnerGuard_test.go "$stage/sing-box/route/"

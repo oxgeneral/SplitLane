@@ -11,12 +11,16 @@ final class PacketCapture {
     private let store = SCDynamicStoreCreate(nil, "SplitLane.capture" as CFString, nil, nil)
     private let directory: URL
     private let owner: uid_t
+    private let apps: [PacketRoutingRule]
+    private var transitions: [ConnectionTransition] = []
+    private var nextTransitionCheck = ContinuousClock.now
     private var token: String?
     private var nextCheck = ContinuousClock.now
     private var nextRouteRefresh = ContinuousClock.now
     private var nextBypassRefresh = ContinuousClock.now
     let capturesTCP: Bool
     private var tunnel = ""
+    private var returningToSystem = false
     private var installedRules = ""
     private var installedAddresses: [String] = []
     private var cachedTCPV4: [String] = ["! lo0"]
@@ -34,10 +38,16 @@ final class PacketCapture {
     init(lease: URL, state: URL, owner: uid_t, executable: URL) throws {
         directory = state.appendingPathComponent("protection")
         self.owner = owner
-        let apps = try Self.readRules(beside: lease, owner: owner)
+        apps = try Self.readRules(beside: lease, owner: owner)
         capturesTCP = apps.contains { $0.relayID != nil }
         SplitLaneLog.info("pf", "Starting packet capture owner=\(owner) apps=\(apps.count) capturesTCP=\(capturesTCP)")
         do {
+            // The privileged copy can have a different view of sockets than the proxy.
+            guard let probe = try? Self.runCommand(executable.path, ["check-owner"]),
+                  probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "owner-ok" else {
+                throw Self.failure("Движок перехвата не может определить владельца соединения. Правила не включены.")
+            }
+            SplitLaneLog.info("pf", "Capture TCP and UDP owner checks passed")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
             let interfaces = try Self.command("/sbin/ifconfig", [])
@@ -89,6 +99,16 @@ final class PacketCapture {
             stop()
             throw error
         }
+    }
+
+    func transitionExistingConnections() throws {
+        guard capturesTCP else { return }
+        transitions = try ConnectionTransition.snapshot(owner: owner, apps: apps,
+                                                        addresses: PacketRoutingConfiguration.liveAddressSnapshot())
+        let pinned = transitions.filter { $0.keepInterface != nil }.count
+        let udp = transitions.filter { $0.transport == .udp }.count
+        SplitLaneLog.info("pf", "Existing connections tcpRetry=\(transitions.count - pinned - udp) tcpPinned=\(pinned) udp=\(udp)")
+        try updateFilter()
     }
 
     func armFallback() throws {
@@ -162,21 +182,26 @@ final class PacketCapture {
             cachedBypassEndpoints = discoverVPNBypassEndpoints()
             nextBypassRefresh = now + .seconds(1)
         }
+        if !transitions.isEmpty && (addressesChanged || now >= nextTransitionCheck) {
+            transitions.removeAll { !$0.isLive }
+            if addressesChanged {
+                for index in transitions.indices { transitions[index].validateInterface(addresses) }
+            }
+            nextTransitionCheck = now + .seconds(1)
+        }
         let rules = PacketRoutingConfiguration.filter(
             owner: owner,
             interface: tunnel,
             capturesTCP: capturesTCP,
             tcpCaptureInterfacesV4: cachedTCPV4,
             tcpCaptureInterfacesV6: cachedTCPV6,
-            bypassEndpoints: cachedBypassEndpoints
+            bypassEndpoints: cachedBypassEndpoints,
+            transitions: transitions
         )
         // The const self table must be reloaded when DHCP or a VPN changes local addresses.
         guard rules != installedRules || addressesChanged else { return }
         let reason = installedRules.isEmpty ? "initial" : (addressesChanged ? "addressesChanged" : "rulesChanged")
-        let filter = directory.appendingPathComponent("filter.conf")
-        try Data(rules.utf8).write(to: filter)
-        _ = try Self.command("/sbin/pfctl", ["-n", "-a", Self.anchor, "-f", filter.path])
-        _ = try Self.command("/sbin/pfctl", ["-a", Self.anchor, "-f", filter.path])
+        try installFilter(rules)
         let addedEndpoints = Set(cachedBypassEndpoints).subtracting(previousBypass)
         let killedAddresses = Set(addedEndpoints.map(\.address))
         for address in killedAddresses {
@@ -402,15 +427,52 @@ final class PacketCapture {
         return contents.contains("anchor \"com.apple/*\"")
     }
 
+    private func installFilter(_ rules: String) throws {
+        let filter = directory.appendingPathComponent("filter.conf")
+        try Data(rules.utf8).write(to: filter)
+        _ = try Self.command("/sbin/pfctl", ["-n", "-a", Self.anchor, "-f", filter.path])
+        _ = try Self.command("/sbin/pfctl", ["-a", Self.anchor, "-f", filter.path])
+    }
+
+    private func packetCount(label: String) -> Int? {
+        guard let labels = try? Self.command("/sbin/pfctl", ["-a", Self.anchor, "-s", "labels"]) else { return nil }
+        return labels.split(separator: "\n").reduce(0) { total, line in
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            guard fields.count >= 3, fields[0] == label, let packets = Int(fields[2]) else { return total }
+            return total + packets
+        }
+    }
+
+    // Only on a requested stop. No new SYN or UDP traffic enters the relay
+    // while the proxy closes and the capture stack notifies its clients.
+    func returnToSystem() {
+        guard token != nil else { return }
+        guard capturesTCP, engine.isRunning else { releaseFilter(); return }
+        if let dropped = packetCount(label: "splitlane-no-uid") {
+            SplitLaneLog.info("pf", "Local TCP SYN packets dropped without a socket UID since last reload: \(dropped)")
+        }
+        do {
+            try installFilter(PacketRoutingConfiguration.shutdownFilter(interface: tunnel))
+            returningToSystem = true
+            SplitLaneLog.info("pf", "New traffic released to macOS, keeping TCP reply path until tunnel shutdown")
+        } catch {
+            SplitLaneLog.error("pf", "Could not keep TCP reply path during shutdown: \(error.localizedDescription)")
+            releaseFilter()
+        }
+    }
+
+    private func releaseFilter() {
+        guard let token else { return }
+        if (try? Self.command("/sbin/pfctl", ["-a", Self.anchor, "-F", "rules"])) != nil {
+            _ = try? Self.command("/sbin/pfctl", ["-X", token])
+            try? FileManager.default.removeItem(at: Self.journal)
+        }
+        self.token = nil
+    }
+
     func stop(keepingFilter: Bool = false) {
         SplitLaneLog.info("pf", "Stopping packet capture keepingFilter=\(keepingFilter) hasToken=\(token != nil) engineRunning=\(engine.isRunning)")
-        if let token, !keepingFilter {
-            if (try? Self.command("/sbin/pfctl", ["-a", Self.anchor, "-F", "rules"])) != nil {
-                _ = try? Self.command("/sbin/pfctl", ["-X", token])
-                try? FileManager.default.removeItem(at: Self.journal)
-            }
-            self.token = nil
-        }
+        if !keepingFilter && !returningToSystem { releaseFilter() }
         if engine.isRunning {
             engine.terminate()
             let deadline = ContinuousClock.now + .seconds(4)
@@ -426,6 +488,12 @@ final class PacketCapture {
                 kill(engine.processIdentifier, SIGKILL)
             }
             engine.waitUntilExit()
+        }
+        if returningToSystem && !keepingFilter {
+            if let replies = packetCount(label: "splitlane-return") {
+                SplitLaneLog.info("pf", "TCP replies during shutdown: \(replies)")
+            }
+            releaseFilter()
         }
         try? engineLifetime.fileHandleForReading.close()
         try? engineLifetime.fileHandleForWriting.close()

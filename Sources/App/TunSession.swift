@@ -124,9 +124,25 @@ final class TunSession {
     }
 
     func stop() {
+        guard !wantsStop else { return }
         SplitLaneLog.info("session", "Stop requested; removing lease file")
         wantsStop = true
         try? FileManager.default.removeItem(at: lease)
+        guard let proxy else { return }
+        // Only the app terminates its own proxy. The privileged helper signals
+        // when macOS has stopped sending new clients to it and TUN can still
+        // deliver the EOF to existing clients. finish() remains the fallback.
+        let marker = ready.deletingLastPathComponent().appendingPathComponent(ProxyOverlaySettings.stopProxyMarker)
+        Task { [process] in
+            while process.isRunning && proxy.isRunning {
+                if FileManager.default.fileExists(atPath: marker.path) {
+                    SplitLaneLog.info("session", "Closing local proxy after system route restored")
+                    proxy.terminate()
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+        }
     }
 
     func finish() -> String? {
@@ -136,8 +152,8 @@ final class TunSession {
         }
         let error = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let proxy, proxy.isRunning {
-            proxy.terminate()
+        if let proxy {
+            if proxy.isRunning { proxy.terminate() }
             proxy.waitUntilExit()
         }
         try? FileManager.default.removeItem(at: directory)

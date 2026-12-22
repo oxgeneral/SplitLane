@@ -624,7 +624,9 @@ struct RoutesView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if router.isRouting {
-                Text("Правила действуют для новых соединений. Если приложение уже было открыто, перезапусти его.")
+                Text(router.isProxyMode && router.routeGroups.rules.contains(where: \.usesTUNInProxyMode)
+                     ? "В группах с TUN перезапуск не нужен. Если загрузка прервалась при смене выхода, повтори её."
+                     : "Правила действуют для новых соединений. Уже открытые соединения могут сохранить прежний выход.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if router.isProxyMode && !hasEnabledRouting && router.hasAssignedApps &&

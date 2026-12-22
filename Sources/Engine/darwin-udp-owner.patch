@@ -1,15 +1,98 @@
 --- a/common/process/searcher_darwin_shared.go
 +++ b/common/process/searcher_darwin_shared.go
-@@ -82,7 +82,7 @@
- 	destination = normalizeDarwinAddrPort(destination)
- 	var lastOwner *adapter.ConnectionOwner
- 	for attempt := range 2 {
+@@ -54,2 +54,3 @@
+-	createdAt time.Time
+-	entries   []darwinConnectionEntry
++	restricted bool
++	createdAt  time.Time
++	entries    []darwinConnectionEntry
+@@ -79,42 +80,28 @@
+-func (f *darwinConnectionFinder) find(network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
+-	networkName := N.NetworkName(network)
+-	source = normalizeDarwinAddrPort(source)
+-	destination = normalizeDarwinAddrPort(destination)
+-	var lastOwner *adapter.ConnectionOwner
+-	for attempt := range 2 {
 -		snapshot, fromCache, err := f.loadSnapshot(networkName, attempt > 0)
-+		snapshot, fromCache, err := f.loadSnapshot(networkName, attempt >= 0)
- 		if err != nil {
- 			return nil, err
- 		}
-@@ -176,6 +176,13 @@
+-		if err != nil {
+-			return nil, err
+-		}
+-		entry, matchKind, err := matchDarwinConnectionEntry(snapshot.entries, networkName, source, destination)
+-		if err != nil {
+-			if err == ErrNotFound && fromCache {
+-				continue
+-			}
+-			return nil, err
+-		}
+-		if fromCache && matchKind != darwinConnectionMatchExact {
+-			continue
+-		}
+-		owner := &adapter.ConnectionOwner{
+-			UserId: entry.uid,
+-		}
+-		lastOwner = owner
+-		if entry.pid == 0 {
+-			return owner, nil
+-		}
+-		processPath, err := getExecPathFromPID(entry.pid)
+-		if err == nil {
+-			owner.ProcessPath = processPath
+-			return owner, nil
+-		}
+-		if fromCache {
+-			continue
+-		}
+-		return owner, nil
+-	}
+-	if lastOwner != nil {
+-		return lastOwner, nil
+-	}
+-	return nil, ErrNotFound
+-}
++func (f *darwinConnectionFinder) find(network string, source netip.AddrPort, destination netip.AddrPort) (*adapter.ConnectionOwner, error) {
++	networkName := N.NetworkName(network)
++	source = normalizeDarwinAddrPort(source)
++	destination = normalizeDarwinAddrPort(destination)
++	entry, err := f.lookup(networkName, source, destination)
++	if err != nil {
++		return nil, err
++	}
++	owner := &adapter.ConnectionOwner{UserId: entry.uid}
++	if entry.pid != 0 {
++		if processPath, err := getExecPathFromPID(entry.pid); err == nil {
++			owner.ProcessPath = processPath
++		}
++	}
++	return owner, nil
++}
++
++func (f *darwinConnectionFinder) lookup(network string, source, destination netip.AddrPort) (darwinConnectionEntry, error) {
++	snapshot, _, err := f.loadSnapshot(network, true)
++	if err != nil {
++		return darwinConnectionEntry{}, err
++	}
++	if snapshot.restricted {
++		return findProcSocket(network, source, destination)
++	}
++	entry, _, err := matchDarwinConnectionEntry(snapshot.entries, network, source, destination)
++	return entry, err
++}
+@@ -149,8 +136,6 @@
+-	value, err := unix.SysctlRaw(spath)
+-	if err != nil {
+-		return darwinSnapshot{}, err
+-	}
+-	return darwinSnapshot{
+-		createdAt: time.Now(),
+-		entries:   parseDarwinSnapshot(value, itemSize),
+-	}, nil
++	value, err := unix.SysctlRaw(spath)
++	if err != nil || len(value) < 2*darwinXinpgenSize || (len(value)-2*darwinXinpgenSize)%itemSize != 0 {
++		return darwinSnapshot{restricted: true}, nil
++	}
++	entries := parseDarwinSnapshot(value, itemSize)
++	return darwinSnapshot{createdAt: time.Now(), entries: entries, restricted: !hasForeignOwner(entries)}, nil
+@@ -176,6 +161,13 @@
  		entry, ok := parseDarwinConnectionEntry(buf[inp:so], buf[so:so+structSize-darwinXsocketOffset])
  		if ok {
  			entries = append(entries, entry)
@@ -23,7 +106,7 @@
  		}
  	}
  	return entries
-@@ -211,37 +218,48 @@
+@@ -211,37 +203,48 @@
  	if !sourceAddr.IsValid() {
  		return darwinConnectionEntry{}, darwinConnectionMatchExact, os.ErrInvalid
  	}

@@ -97,6 +97,8 @@ mkdir -m 700 "$private"
 /bin/cp "$config_source" "$private/config.json"
 printf '%s  %s\n%s  %s\n' "$engine_sha" "$private/sing-box" "$config_sha" "$private/config.json" |
     /usr/bin/shasum -a 256 -c >/dev/null
+[[ "$("$private/sing-box" check-owner)" == "owner-ok" ]] ||
+    fail "Движок не может определить владельца соединения. Правила не включены."
 "$private/sing-box" check -c "$private/config.json"
 "$private/sing-box" run --disable-color -c "$private/config.json" >> "$private/engine.log" 2>&1 &
 pid=$!

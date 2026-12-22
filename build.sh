@@ -12,7 +12,7 @@ mkdir -p .build
 arch="$(uname -m)"
 compiler=(xcrun swiftc -module-cache-path "$PWD/.build/ModuleCache" -swift-version 5 -target "$arch-apple-macos15.0")
 if [[ "$mode" == test ]]; then
-    "${compiler[@]}" Sources/Shared/*.swift Tests/{Check,ProxyPermissionCheck,NetworkAdaptationCheck}.swift -o .build/check
+    "${compiler[@]}" Sources/Shared/*.swift Tests/{Check,ConnectionTransitionCheck,ProxyPermissionCheck,NetworkAdaptationCheck}.swift -o .build/check
     .build/check
     exit
 fi
@@ -108,6 +108,7 @@ if [[ "$mode" == tun || "$mode" == local || "$mode" == standalone || "$mode" == 
     engine_stamp=.build/engines/sing-box-local.stamp
     if [[ ! -x .build/engines/sing-box-local || ! -f "$engine_stamp" || build-engine.sh -nt "$engine_stamp" ||
           Sources/Engine/darwin-udp-owner.patch -nt "$engine_stamp" || Tests/DarwinUDPOwner_test.go -nt "$engine_stamp" ||
+          Sources/Engine/socket_owner_darwin.go -nt "$engine_stamp" || Sources/Engine/check_owner_darwin.go -nt "$engine_stamp" ||
           Sources/Engine/darwin-udp-scope.patch -nt "$engine_stamp" || Sources/Engine/udp_scope_darwin.go -nt "$engine_stamp" ||
           Tests/UDPScope_test.go -nt "$engine_stamp" ||
           Sources/Engine/darwin-dns.patch -nt "$engine_stamp" || Tests/DarwinDNS_test.go -nt "$engine_stamp" ||
@@ -127,7 +128,7 @@ if [[ "$mode" == tun || "$mode" == local || "$mode" == standalone || "$mode" == 
     if [[ "$mode" != tun ]]; then
         helper="$app/Contents/MacOS/proxy-overlay"
         "${compiler[@]}" -parse-as-library Sources/Tools/{ProxyOverlay,PacketCapture,VPNProxyOverlay}.swift \
-            Sources/Shared/{SystemTimeZoneCommand,PacketRoutingConfiguration,ProxyOverlaySettings,ProxyOverlayRequest,SplitLaneLog}.swift -o "$helper"
+            Sources/Shared/{SystemTimeZoneCommand,PacketRoutingConfiguration,ConnectionTransition,ProxyOverlaySettings,ProxyOverlayRequest,SplitLaneLog}.swift -o "$helper"
         codesign --force --identifier "$app_id.proxy-overlay" "${sign_options[@]}" "$helper"
         cp Sources/Engine/run-proxy.sh Sources/Engine/run-engine.sh Sources/Engine/proxy-permission.sh "$app/Contents/Resources/"
         helper_sha="$(shasum -a 256 "$helper" | awk '{print $1}')"

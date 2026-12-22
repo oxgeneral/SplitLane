@@ -46,6 +46,7 @@ struct TunConfiguration: Sendable {
             outbounds.append(outbound)
         }
 
+        rules += PacketRoutingConfiguration.unknownOwnerRules()
         if let systemIPv6 {
             interfaces.insert(systemIPv6)
             outbounds.append(["type": "direct", "tag": "system-ipv6", "bind_interface": systemIPv6])

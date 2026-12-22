@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -162,6 +164,106 @@ func BenchmarkDarwinUDPOwnerLookup(b *testing.B) {
 	for b.Loop() {
 		if _, err := finder.find(N.NetworkUDP, source, peer); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestDarwinTCPOwnerVisibility(t *testing.T) {
+	self := uint32(os.Getpid())
+	if hasForeignOwner(nil) || hasForeignOwner([]darwinConnectionEntry{{pid: 0}, {pid: self}}) {
+		t.Fatal("empty or self-only PCBs cannot identify a client")
+	}
+	if !hasForeignOwner([]darwinConnectionEntry{{pid: self}, {pid: self + 1}}) {
+		t.Fatal("foreign process is visible")
+	}
+	source := netip.MustParseAddrPort("127.0.0.1:51323")
+	peer := netip.MustParseAddrPort("127.0.0.1:39878")
+	a := darwinConnectionEntry{localAddr: source.Addr(), localPort: source.Port(), remoteAddr: peer.Addr(), remotePort: peer.Port(), pid: 1, uid: 501}
+	b := a
+	b.pid++
+	if _, _, err := matchDarwinConnectionEntry([]darwinConnectionEntry{a, b}, N.NetworkTCP, source, peer); err != ErrNotFound {
+		t.Fatal("conflicting owners must not select a route")
+	}
+}
+
+// Use a different PID. A same-process socket would pass even with macOS's
+// restricted pcblist_n, the exact regression that disconnected the whole proxy.
+func TestDarwinTCPOwnerCrossProcess(t *testing.T) {
+	if network := os.Getenv("SPLITLANE_TEST_NETWORK"); network != "" {
+		source := netip.MustParseAddrPort(os.Getenv("SPLITLANE_TEST_SOURCE"))
+		peer := netip.MustParseAddrPort(os.Getenv("SPLITLANE_TEST_PEER"))
+		if err := CheckDarwinParentOwner(network, source, peer); err != nil {
+			t.Fatal(err)
+		}
+		finder := newDarwinConnectionFinder(time.Hour)
+		finder.builder = func(string) (darwinSnapshot, error) { return darwinSnapshot{restricted: true}, nil }
+		for _, dst := range []netip.AddrPort{peer, {}} {
+			if network == N.NetworkUDP && !dst.IsValid() {
+				continue
+			}
+			entry, err := finder.lookup(network, source, dst)
+			if err != nil || entry.pid != uint32(os.Getppid()) || entry.uid != int32(os.Getuid()) {
+				t.Fatalf("lookup: %+v %v", entry, err)
+			}
+			owner, err := finder.find(network, source, dst)
+			if err != nil || owner.ProcessPath == "" {
+				t.Fatalf("missing client path: %+v %v", owner, err)
+			}
+		}
+		wrongPeer := netip.AddrPortFrom(peer.Addr(), peer.Port()^1)
+		if _, err := finder.lookup(network, source, wrongPeer); err == nil {
+			t.Fatal("matched socket connected to a different peer")
+		}
+		return
+	}
+	for _, v := range []struct{ family, addr string }{{"4", "127.0.0.1:0"}, {"6", "[::1]:0"}} {
+		for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+			t.Run(network+v.family, func(t *testing.T) {
+				listener, err := net.Listen("tcp"+v.family, v.addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer listener.Close()
+				conn, err := net.DialTimeout(network+v.family, listener.Addr().String(), time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				exe, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
+				}
+				child := exec.Command(exe, "-test.run=^TestDarwinTCPOwnerCrossProcess$")
+				child.Env = append(os.Environ(), "SPLITLANE_TEST_NETWORK="+network,
+					"SPLITLANE_TEST_SOURCE="+conn.LocalAddr().String(), "SPLITLANE_TEST_PEER="+conn.RemoteAddr().String())
+				if out, err := child.CombinedOutput(); err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+			})
+		}
+	}
+}
+
+func TestDarwinUDPOwnerLiveWildcardAndClose(t *testing.T) {
+	for _, addr := range []string{"0.0.0.0:0", "[::]:0"} {
+		socket, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		local := socket.LocalAddr().(*net.UDPAddr).AddrPort()
+		ip := "127.0.0.1"
+		if local.Addr().Is6() {
+			ip = "::1"
+		}
+		source := netip.AddrPortFrom(netip.MustParseAddr(ip), local.Port())
+		peer := netip.AddrPortFrom(source.Addr(), 4523)
+		entry, err := findProcSocket(N.NetworkUDP, source, peer)
+		socket.Close()
+		if err != nil || entry.pid != uint32(os.Getpid()) {
+			t.Fatalf("wildcard %s: %+v %v", addr, entry, err)
+		}
+		if _, err = findProcSocket(N.NetworkUDP, source, peer); err == nil {
+			t.Fatal("closed socket still attributed")
 		}
 	}
 }

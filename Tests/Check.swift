@@ -5,6 +5,19 @@ import Network
 struct Check {
     static func main() throws {
         checkProxyOverlayRecovery()
+        try checkConnectionTransition()
+        // Exit code zero without the child process's proof must not enable the proxy.
+        for executable in ["/usr/bin/true", "/usr/bin/false"] {
+            do {
+                try ProxyRoutingConfiguration.checkOwnerLookup(engine: URL(fileURLWithPath: executable))
+                preconditionFailure("An unverified engine was accepted")
+            } catch {
+                precondition(error.localizedDescription.contains("Правила не включены"))
+            }
+        }
+        if let engine = ProcessInfo.processInfo.environment["SPLITLANE_TEST_ENGINE"] {
+            try ProxyRoutingConfiguration.checkOwnerLookup(engine: URL(fileURLWithPath: engine))
+        }
         try ProxyPermissionCheck.run()
         NetworkAdaptationCheck.run()
         let route = Route(kind: .socks5, target: "127.0.0.1", port: "1080")
@@ -104,6 +117,19 @@ struct Check {
             // Default nil flags in proxy mode enable full isolation (TUN + WebRTC/UDP blocking).
             let defaultSafari = AppRule(name: "Safari", path: safariURL.path, signingID: "com.apple.Safari", route: route)
             precondition(defaultSafari.usesTUNInProxyMode && defaultSafari.blocksUDPInProxyMode)
+            if ProcessInfo.processInfo.environment["SPLITLANE_TEST_ENGINE"] != nil {
+                // Generate the standalone TUN rules without installing routes or changing the running VPN.
+                let probe = try TunConfiguration.make(rules: [defaultSafari], probe: true)
+                let json = try JSONSerialization.jsonObject(with: probe.data) as! [String: Any]
+                let routing = json["route"] as! [String: Any]
+                let rules = routing["rules"] as! [[String: Any]]
+                precondition(routing["final"] as? String == "system" && rules.count == 5)
+                precondition(rules[0]["outbound"] as? String == "1 Safari")
+                precondition(rules.dropFirst().allSatisfy { $0["action"] as? String == "reject" })
+                precondition((rules[1]["rules"] as? [[String: Any]])?.first?["network"] as? String == "udp")
+                precondition((rules[2]["rules"] as? [[String: Any]])?.first?["network"] as? String == "tcp")
+                precondition(rules.suffix(2).allSatisfy { ($0["process_path_regex"] as? String)?.contains("WebKit") == true })
+            }
             let defaultProxy = try ProxyRoutingConfiguration.make(rules: [defaultSafari])
             precondition(defaultProxy.packetRules.count == 1 &&
                          defaultProxy.packetRules[0].path == safariURL.path &&
@@ -201,6 +227,7 @@ struct Check {
             let combined = try ProxyRoutingConfiguration.make(rules: [safari, finder])
             let relayIDs = Set(combined.packetRules.compactMap(\.relayID))
             precondition(relayIDs.count == 2)
+            precondition(combined.packetRules.allSatisfy { $0.existingInterface == nil })
             let combinedJSON = try JSONSerialization.jsonObject(with: combined.data) as! [String: Any]
             let combinedOutbounds = combinedJSON["outbounds"] as! [[String: Any]]
             let combinedProxyRules = (combinedJSON["route"] as! [String: Any])["rules"] as! [[String: Any]]
@@ -233,6 +260,11 @@ struct Check {
             var directFinder = finder
             directFinder.route = Route(kind: .direct, target: directIface)
             let withIsolatedDNS = try ProxyRoutingConfiguration.make(rules: [safari, directFinder])
+            let manifest = try JSONEncoder().encode(withIsolatedDNS.packetRules)
+            let transitions = try JSONDecoder().decode([PacketRoutingRule].self, from: manifest)
+            precondition(transitions.count == 2 && transitions == withIsolatedDNS.packetRules)
+            precondition(transitions.first { $0.path == finderURL.path }?.existingInterface == directIface)
+            precondition(transitions.first { $0.path == safariURL.path }?.existingInterface == nil)
             let vpnJSON = try JSONSerialization.jsonObject(with: withIsolatedDNS.data) as! [String: Any]
             let vpnOutbounds = vpnJSON["outbounds"] as! [[String: Any]]
             let vpnOutbound = vpnOutbounds.first { $0["bind_interface"] as? String == "splitlane-vpn-service:" + profileID }
@@ -291,6 +323,13 @@ struct Check {
             bypassEndpoints: vpnBypass
         )
         precondition(vpnScopedFilter.contains("pass out quick on utun12 route-to (utun9 172.31.252.2) inet proto tcp"))
+        let guards = vpnScopedFilter.split(separator: "\n").filter { $0.contains("user = unknown") }
+        precondition(guards.count == 2 && guards.allSatisfy {
+            $0.contains("proto tcp from <splitlane_local_addresses> to ! <splitlane_webrtc_exempt") &&
+            $0.hasSuffix("user = unknown flags S/SA label \"splitlane-no-uid\"")
+        })
+        precondition(guards[0].hasPrefix("block drop out quick on utun12 inet "))
+        precondition(guards[1].hasPrefix("block drop out quick on ! lo0 inet6 "))
         precondition(!vpnScopedFilter.contains("pass out quick on ! lo0 route-to (utun9 172.31.252.2) inet proto tcp"))
         precondition(vpnScopedFilter.contains("pass out quick on ! lo0 route-to (utun9 172.31.252.2) inet proto udp"))
         precondition(!vpnScopedFilter.contains("193.108.57.4")) // IPv4 TCP bypass not needed when en0 IPv4 TCP is uncaptured
@@ -460,6 +499,9 @@ struct Check {
         let original: [String: Any] = ["HTTPEnable": 0, "HTTPProxy": "127.0.0.1", "HTTPPort": 8080,
                                        "ExceptionsList": ["internal.example"], "FTPPassive": 1]
         let stale = ProxyOverlaySettings.installing(on: original, port: port)
+        precondition(ProxyOverlaySettings.usesLocalProxy(stale, port: port))
+        precondition(!ProxyOverlaySettings.usesLocalProxy(original, port: port))
+        precondition(!ProxyOverlaySettings.usesLocalProxy(stale, port: port + 1))
         precondition(ProxyOverlaySettings.baseline(original, state: [:], port: port)?["HTTPPort"] as? Int == 8080)
         precondition(ProxyOverlaySettings.baseline(stale, state: stale, port: port)?["HTTPEnable"] as? Int == 0)
         precondition(ProxyOverlaySettings.baseline(stale, state: [:], port: port)?["HTTPSEnable"] as? Int == 0)
@@ -468,9 +510,11 @@ struct Check {
 
         var foreign = stale
         foreign["HTTPProxy"] = "another.proxy.example"
+        precondition(ProxyOverlaySettings.usesLocalProxy(foreign, port: port))
         precondition(ProxyOverlaySettings.baseline(foreign, state: [:], port: port) == nil)
         precondition(ProxyOverlaySettings.baseline(stale, state: foreign, port: port) == nil)
         let partial = ProxyOverlaySettings.restoring(foreign, original: original, installed: stale)
+        precondition(!ProxyOverlaySettings.usesLocalProxy(partial, port: port))
         precondition(partial["HTTPProxy"] as? String == "another.proxy.example" &&
                      partial["HTTPEnable"] as? Int == 1 && partial["HTTPPort"] as? Int == Int(port))
         var automatic = stale
