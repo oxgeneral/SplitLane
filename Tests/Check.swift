@@ -20,6 +20,7 @@ struct Check {
         }
         try ProxyPermissionCheck.run()
         NetworkAdaptationCheck.run()
+        try CorporateRoutingCheck.run()
         let route = Route(kind: .socks5, target: "127.0.0.1", port: "1080")
         precondition(route.proxyEndpoint == .hostPort(host: "127.0.0.1", port: 1080))
         let credentials = ProxyCredentials(username: "proxy-user", password: "p:a@ss")

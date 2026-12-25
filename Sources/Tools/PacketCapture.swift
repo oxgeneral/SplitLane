@@ -12,6 +12,7 @@ final class PacketCapture {
     private let directory: URL
     private let owner: uid_t
     private let apps: [PacketRoutingRule]
+    private var destinations: [DestinationGuard] = []
     private var transitions: [ConnectionTransition] = []
     private var nextTransitionCheck = ContinuousClock.now
     private var token: String?
@@ -35,27 +36,31 @@ final class PacketCapture {
         "tunnel=\(tunnel) tcpV4=[\(cachedTCPV4.joined(separator: ","))] tcpV6=[\(cachedTCPV6.joined(separator: ","))] bypass=\(cachedBypassEndpoints.count)"
     }
 
-    init(lease: URL, state: URL, owner: uid_t, executable: URL) throws {
+    init(apps: [PacketRoutingRule], state: URL, owner: uid_t, executable: URL) throws {
         directory = state.appendingPathComponent("protection")
         self.owner = owner
-        apps = try Self.readRules(beside: lease, owner: owner)
+        self.apps = apps
         capturesTCP = apps.contains { $0.relayID != nil }
         SplitLaneLog.info("pf", "Starting packet capture owner=\(owner) apps=\(apps.count) capturesTCP=\(capturesTCP)")
         do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            try Self.checkAnchor(allowRestoreDefault: true)
+            if apps.isEmpty {
+                try enableFilter()
+                return
+            }
             // The privileged copy can have a different view of sockets than the proxy.
             guard let probe = try? Self.runCommand(executable.path, ["check-owner"]),
                   probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "owner-ok" else {
                 throw Self.failure("Движок перехвата не может определить владельца соединения. Правила не включены.")
             }
             SplitLaneLog.info("pf", "Capture TCP and UDP owner checks passed")
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
             let interfaces = try Self.command("/sbin/ifconfig", [])
             guard !interfaces.contains(PacketRoutingConfiguration.ipv4),
                   !interfaces.contains(PacketRoutingConfiguration.ipv6) else {
                 throw Self.failure("Адрес интерфейса перехвата уже используется.")
             }
-            try Self.checkAnchor(allowRestoreDefault: true)
             let config = directory.appendingPathComponent("tun.json")
             try PacketRoutingConfiguration.make(apps: apps).write(to: config)
             let fallback = PacketRoutingConfiguration.filter(owner: owner, interface: nil, capturesTCP: capturesTCP)
@@ -85,13 +90,7 @@ final class PacketCapture {
                 throw Self.failure("Не удалось открыть виртуальный сетевой интерфейс SplitLane.")
             }
             self.tunnel = tunnel
-            let enabled = try Self.command("/sbin/pfctl", ["-E"])
-            guard let value = enabled.split(separator: "\n").first(where: { $0.hasPrefix("Token") })?
-                .split(whereSeparator: \.isWhitespace).last, UInt64(value) != nil else {
-                throw Self.failure("Не удалось получить разрешение на временное правило фильтра.")
-            }
-            token = String(value)
-            try Data(value.utf8).write(to: Self.journal, options: .atomic)
+            try enableFilter()
             SplitLaneLog.info("pf", "Capture tunnel ready tunnel=\(tunnel) enginePID=\(engine.processIdentifier)")
             try check()
         } catch {
@@ -101,9 +100,37 @@ final class PacketCapture {
         }
     }
 
+    private func enableFilter() throws {
+        let enabled = try Self.command("/sbin/pfctl", ["-E"])
+        guard let value = enabled.split(separator: "\n").first(where: { $0.hasPrefix("Token") })?
+            .split(whereSeparator: \.isWhitespace).last, UInt64(value) != nil else {
+            throw Self.failure("Не удалось получить разрешение на временное правило фильтра.")
+        }
+        token = String(value)
+        try Data(value.utf8).write(to: Self.journal, options: .atomic)
+    }
+
+    func setDestinations(_ next: [DestinationGuard]) throws {
+        guard next != destinations else { return }
+        let failClosed = next.map(\.block).joined() + (apps.isEmpty ? "" :
+            PacketRoutingConfiguration.filter(owner: owner, interface: nil, capturesTCP: capturesTCP))
+        try failClosed.write(to: fallbackRules, atomically: true, encoding: .utf8)
+        destinations = next
+        try updateFilter()
+    }
+
     func transitionExistingConnections() throws {
         guard capturesTCP else { return }
-        transitions = try ConnectionTransition.snapshot(owner: owner, apps: apps,
+        let owners = Set(apps.compactMap(\.externalOwner))
+        let active = ExternalTunnel.verified(owners: owners)
+        let rules = apps.map { app in
+            var rule = app
+            if let owner = app.externalOwner {
+                rule.existingInterface = active.first { $0.id == owner }?.interface
+            }
+            return rule
+        }
+        transitions = try ConnectionTransition.snapshot(owner: owner, apps: rules,
                                                         addresses: PacketRoutingConfiguration.liveAddressSnapshot())
         let pinned = transitions.filter { $0.keepInterface != nil }.count
         let udp = transitions.filter { $0.transport == .udp }.count
@@ -145,7 +172,7 @@ final class PacketCapture {
     }
 
     func check() throws {
-        guard engine.isRunning else { throw Self.failure("Сетевой движок перехвата SplitLane остановился.") }
+        guard apps.isEmpty || engine.isRunning else { throw Self.failure("Сетевой движок перехвата SplitLane остановился.") }
         try updateFilter()
         guard ContinuousClock.now >= nextCheck else { return }
         try Self.checkAnchor()
@@ -153,6 +180,7 @@ final class PacketCapture {
         let status = try Self.command("/sbin/pfctl", ["-si"])
         let expectedCount = installedRules.split(separator: "\n").filter { $0.contains("route-to") }.count
         guard rules.split(separator: "\n").filter({ $0.contains("route-to") }).count == expectedCount,
+              rules.split(separator: "\n").filter({ $0.contains("splitlane-host") }).count == destinations.count,
               status.split(separator: "\n").contains(where: { $0.hasPrefix("Status: Enabled") }) else {
             throw Self.failure("Системные правила перехвата трафика исчезли.")
         }
@@ -160,6 +188,14 @@ final class PacketCapture {
     }
 
     private func updateFilter() throws {
+        let guardRules = destinations.map(\.filter).joined()
+        if apps.isEmpty {
+            if installedRules != guardRules {
+                try installFilter(guardRules)
+                installedRules = guardRules
+            }
+            return
+        }
         let addresses = PacketRoutingConfiguration.liveAddressSnapshot()
         guard addresses.contains("\(tunnel) inet \(PacketRoutingConfiguration.ipv4)") else {
             throw Self.failure("Виртуальный сетевой интерфейс SplitLane исчез.")
@@ -189,7 +225,7 @@ final class PacketCapture {
             }
             nextTransitionCheck = now + .seconds(1)
         }
-        let rules = PacketRoutingConfiguration.filter(
+        let rules = guardRules + PacketRoutingConfiguration.filter(
             owner: owner,
             interface: tunnel,
             capturesTCP: capturesTCP,
@@ -542,7 +578,7 @@ final class PacketCapture {
         exit "$result"
         """#
 
-    private static func readRules(beside lease: URL, owner: uid_t) throws -> [PacketRoutingRule] {
+    static func readRules(beside lease: URL, owner: uid_t) throws -> PacketManifest {
         let manifest = lease.deletingLastPathComponent().appendingPathComponent(PacketRoutingConfiguration.manifest)
         let fd = open(manifest.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { throw failure("Список приложений для перехвата трафика недоступен.") }
@@ -552,14 +588,16 @@ final class PacketCapture {
         guard fstat(fd, &info) == 0, info.st_uid == owner, info.st_mode & S_IFMT == S_IFREG,
               (1...65_536).contains(info.st_size), let data = try file.read(upToCount: 65_537),
               data.count <= 65_536 else { throw failure("Неверный файл правил перехвата трафика.") }
-        let apps = try JSONDecoder().decode([PacketRoutingRule].self, from: data)
+        let manifestData = try JSONDecoder().decode(PacketManifest.self, from: data)
+        try NetworkPolicy.validate(manifestData.policies)
+        let apps = manifestData.apps
         let ids = apps.compactMap(\.relayID)
-        guard !apps.isEmpty, Set(ids).count == ids.count,
+        guard (!apps.isEmpty || !manifestData.policies.isEmpty), Set(ids).count == ids.count,
               apps.allSatisfy({ $0.path.hasPrefix("/") && $0.path.hasSuffix(".app") && !$0.path.contains("\0") &&
                   ($0.blockUDP || $0.relayID != nil) }) else {
             throw failure("Неверный список приложений для перехвата трафика.")
         }
-        return apps
+        return manifestData
     }
 
     private static func interface(in output: String, address: String) -> String? {
@@ -573,7 +611,7 @@ final class PacketCapture {
         return nil
     }
 
-    private static func command(_ path: String, _ arguments: [String]) throws -> String {
+    static func command(_ path: String, _ arguments: [String]) throws -> String {
         let result = try runCommand(path, arguments)
         return [result.stdout, result.stderr].filter { !$0.isEmpty }.joined(separator: "\n")
     }

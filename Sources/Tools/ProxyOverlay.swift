@@ -27,6 +27,7 @@ struct ProxyOverlay {
             defer { close(lock) }
             var firstError: Error?
             let steps: [(String, () throws -> Void)] = [
+                ("ManagedHostRoutes.recover", { try ManagedHostRoutes.recover() }),
                 ("PacketCapture.recover", { try PacketCapture.recover() }),
                 ("ProxyOverlay.restore", { try restore() }),
                 ("ProxyOverlay.cleanLegacyVPNProxies", { try cleanLegacyVPNProxies() }),
@@ -124,6 +125,8 @@ struct ProxyOverlay {
                                                 attributes: [.posixPermissions: 0o755])
         var vpnOverlay = VPNProxyOverlay()
         var protection: PacketCapture?
+        var network: NetworkOverlay?
+        var hasApps = true
         var timeZoneStarted = false
         var wasReady = false
         defer {
@@ -155,6 +158,8 @@ struct ProxyOverlay {
                 protection?.returnToSystem()
                 stopProxyAfterRestore(request, state: state)
             }
+            do { try network?.stop() }
+            catch { SplitLaneLog.error("helper", "Host route recovery pending: \(error.localizedDescription)") }
             protection?.stop(keepingFilter: keepFilter)
             try? FileManager.default.removeItem(at: state)
             if timeZoneStarted {
@@ -167,15 +172,30 @@ struct ProxyOverlay {
             SplitLaneLog.info("helper", "Session cleanup finished pid=\(getpid()) fds=\(SplitLaneLog.openFDCount())")
         }
         if let owner = request.packetCaptureOwner {
-            protection = try PacketCapture(lease: lease, state: state, owner: owner,
-                                           executable: URL(fileURLWithPath: CommandLine.arguments[0] + ".engine"))
+            let manifest = try PacketCapture.readRules(beside: lease, owner: owner)
+            let executable = URL(fileURLWithPath: CommandLine.arguments[0] + ".engine")
+            hasApps = manifest.hasApps
+            if !manifest.apps.isEmpty || manifest.policies.contains(where: { !$0.hosts.isEmpty }) {
+                protection = try PacketCapture(apps: manifest.apps, state: state, owner: owner, executable: executable)
+            }
+            if !manifest.policies.isEmpty {
+                network = try NetworkOverlay(policies: manifest.policies, store: store, executable: executable, state: state)
+            }
         }
 
         var activeServices: [String] = []
         var nextHeartbeat = ContinuousClock.now + .seconds(60)
         while try active() {
             let shouldContinue = try autoreleasepool { () -> Bool in
+                try network?.check(protection: protection)
                 try protection?.check()
+                if !hasApps {
+                    if !wasReady {
+                        try Data().write(to: ready)
+                        wasReady = true
+                    }
+                    return true
+                }
                 let next = primaryServices(store)
                 if next != activeServices {
                     SplitLaneLog.info("helper", "Primary services changed old=[\(activeServices.joined(separator: ","))] new=[\(next.joined(separator: ","))]")

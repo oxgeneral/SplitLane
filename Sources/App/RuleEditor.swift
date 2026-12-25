@@ -53,6 +53,7 @@ struct GroupEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var group: RouteGroup
     @State private var selectingProfile = false
+    @State private var selectingService = false
     @State private var selectingTimeZone = false
     @State private var didChooseCategory = false
     @State private var credentials = ProxyCredentials()
@@ -69,6 +70,7 @@ struct GroupEditor: View {
     let interfaces: [NetworkChoice]
     let vpns: [NetworkChoice]
     let vpnApps: [NetworkChoice]
+    let externalTunnels: [ExternalTunnel]
     let connectedVPNApps: Set<String>
     let connectedVPNProfiles: Set<String>
     let supportsWireGuard: Bool
@@ -89,13 +91,15 @@ struct GroupEditor: View {
         case app(String)
         case amnezia
         case profile(String)
+        case external(String)
+        case chooseService
         case wireguard
     }
 
     private var category: Category {
         switch group.route.kind {
         case .direct: .direct
-        case .vpnApp, .vpn, .wireguard, .amnezia: .vpn
+        case .vpnApp, .vpn, .externalVPN, .wireguard, .amnezia: .vpn
         case .http, .https, .socks5: .proxy
         }
     }
@@ -123,6 +127,7 @@ struct GroupEditor: View {
                 switch group.route.kind {
                 case .vpnApp where !group.route.target.isEmpty: .app(group.route.target)
                 case .vpn where !group.route.target.isEmpty: .profile(group.route.target)
+                case .externalVPN: .external(group.route.target)
                 case .amnezia: .amnezia
                 case .wireguard: .wireguard
                 default: .none
@@ -131,8 +136,12 @@ struct GroupEditor: View {
             set: { choice in
                 switch choice {
                 case .none: group.route = Route(kind: .vpnApp)
-                case .app(let id): group.route = Route(kind: .vpnApp, target: id)
-                case .profile(let id): group.route = Route(kind: .vpn, target: id)
+                case .app(let id): group.route = Route(kind: .vpnApp, target: id, dns: .connection)
+                case .chooseService: selectingService = true
+                case .external(let path):
+                    group.route = Route(kind: .externalVPN, target: path, dns: .connection)
+                    group.useTUN = true
+                case .profile(let id): group.route = Route(kind: .vpn, target: id, dns: .connection)
                 case .amnezia: group.route = Route(kind: .amnezia)
                 case .wireguard: group.route = Route(kind: .wireguard)
                 }
@@ -170,6 +179,9 @@ struct GroupEditor: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
+                }
+                if supportsGroupTUN, categorySelection.wrappedValue != nil {
+                    NetworkPolicyFields(route: $group.route)
                 }
                 if !editing { applicationSection }
                 Section {
@@ -226,7 +238,7 @@ struct GroupEditor: View {
             }
             .padding(16)
         }
-        .frame(width: 470, height: 480)
+        .frame(width: 500, height: supportsGroupTUN ? 590 : 480)
         .disabled(saving)
         .task {
             guard supportsProxyCredentials, let id = group.route.proxyCredentialID else { return }
@@ -238,6 +250,11 @@ struct GroupEditor: View {
             } catch {
                 guard !Task.isCancelled, group.route.proxyCredentialID == id else { return }
                 errorMessage = error.localizedDescription
+            }
+        }
+        .fileImporter(isPresented: $selectingService, allowedContentTypes: [.executable, .unixExecutable]) { result in
+            if case .success(let url) = result {
+                vpnSelection.wrappedValue = .external(url.resolvingSymlinksInPath().path)
             }
         }
         .fileImporter(isPresented: $selectingProfile, allowedContentTypes: [UTType(filenameExtension: "conf") ?? .data]) {
@@ -280,7 +297,7 @@ struct GroupEditor: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else if selectedApps.isEmpty {
-                Text("Добавь хотя бы одно приложение, чтобы сразу включить правила.")
+                Text(group.route.hasDestinations ? "Для правил на весь Mac приложения не обязательны." : "Добавь приложение или укажи адреса для всего Mac.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -295,6 +312,7 @@ struct GroupEditor: View {
                     get: { group.usesTUNInProxyMode },
                     set: { group.useTUN = $0 }
                 ))
+                .disabled(group.route.kind == .externalVPN)
                 Text("Перехватывает прямые соединения. При смене выхода приложение может переподключиться без перезапуска. Запросы к системному DNS могут идти через macOS.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -317,6 +335,17 @@ struct GroupEditor: View {
                 ForEach(vpnApps) { choice in
                     Text(choice.name).tag(VPNChoice.app(choice.id))
                 }
+                if supportsGroupTUN {
+                    Section("Внешний VPN") {
+                        if case .external(let id) = vpnSelection.wrappedValue, !externalTunnels.contains(where: { $0.id == id }) {
+                            Text("\(URL(fileURLWithPath: id).lastPathComponent) · проверка при включении").tag(VPNChoice.external(id))
+                        }
+                        ForEach(externalTunnels) { tunnel in
+                            Text(tunnel.interface.isEmpty ? "\(tunnel.name) · проверка при включении" : "\(tunnel.name) · \(tunnel.interface)").tag(VPNChoice.external(tunnel.id))
+                        }
+                        Text("Выбрать файл службы…").tag(VPNChoice.chooseService)
+                    }
+                }
                 if supportsAmnezia || group.route.kind == .amnezia {
                     Text("AmneziaVPN · отдельный выход").tag(VPNChoice.amnezia)
                 }
@@ -331,7 +360,11 @@ struct GroupEditor: View {
                     Text("Отдельный WireGuard").tag(VPNChoice.wireguard)
                 }
             }
-            if group.route.kind == .wireguard {
+            if group.route.kind == .externalVPN {
+                Text(group.route.target).font(.caption.monospaced()).textSelection(.enabled)
+                Text("При переподключении SplitLane найдёт туннель по службе. Если подходящих туннелей нет или их несколько, соединения группы блокируются.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if group.route.kind == .wireguard {
                 Button(group.route.target.isEmpty ? "Выбрать файл WireGuard" :
                         URL(fileURLWithPath: group.route.target).lastPathComponent) { selectingProfile = true }
                 Picker("Сеть для подключения", selection: Binding(
@@ -485,6 +518,7 @@ struct GroupEditor: View {
     private var canSave: Bool {
         switch group.route.kind {
         case .direct: interfaces.contains { $0.id == group.route.target }
+        case .externalVPN: supportsGroupTUN && group.route.target.hasPrefix("/")
         case .vpnApp: vpnApps.contains { $0.id == group.route.target }
         case .amnezia: supportsAmnezia
         case .vpn: vpns.contains { $0.id == group.route.target }

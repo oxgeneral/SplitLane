@@ -78,6 +78,8 @@ struct TunConfiguration: Sendable {
     static func makeOutbound(for app: AppRule) throws -> [String: Any] {
         let route = app.route
         switch route.kind {
+        case .externalVPN:
+            throw failure("Внешний VPN требует режима совместной работы с VPN.")
         case .amnezia:
             throw failure("Отдельный выход AmneziaVPN доступен в локальной сборке.")
         case .wireguard:

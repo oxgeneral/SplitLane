@@ -2,6 +2,7 @@ import Foundation
 import NetworkExtension
 import SwiftUI
 import SystemExtensions
+import ServiceManagement
 
 @MainActor
 final class Router: ObservableObject {
@@ -12,6 +13,9 @@ final class Router: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var proxyPermission = ProxyPermission.isInstalled
     @Published private(set) var recoveryPending = false
+    @Published private(set) var activeExternalTunnels: [ExternalTunnel] = []
+    @Published private(set) var networkWarning: String?
+    @Published private(set) var startAtLogin = UserDefaults.standard.bool(forKey: "startRulesAtLogin")
     @Published private var awaitingApproval = false
     @Published private var preparingPermission = false
 
@@ -39,7 +43,7 @@ final class Router: ObservableObject {
         busy || wantsRouting || recoveryPending || (isInstallable && ![.invalid, .disconnected].contains(connection))
     }
     var isRouting: Bool { (isLocal ? enabled : connection == .connected) && !busy }
-    var hasAssignedApps: Bool { routeGroups.groups.contains { !$0.apps.isEmpty } }
+    var hasRules: Bool { routeGroups.groups.contains { !$0.apps.isEmpty || (isProxyMode && $0.route.hasDestinations) } }
     var status: String {
         if isLocal {
             if busy {
@@ -51,6 +55,7 @@ final class Router: ObservableObject {
             }
             if enabled {
                 if isProxyMode {
+                    if routeGroups.rules.isEmpty { return "Правила для всего Mac включены" }
                     return routeGroups.rules.contains(where: \.usesTUNInProxyMode)
                         ? "Правила включены · перехват TCP/UDP (TUN)" : "Правила включены · HTTP и HTTPS"
                 }
@@ -76,6 +81,26 @@ final class Router: ObservableObject {
         }
         recoveryPending = isProxyMode && ProxyOverlaySettings.recoveryPending
         SplitLaneLog.info("router", "Initialized mode=\(isProxyMode ? "proxy" : (isLocal ? "tun" : (isInstallable ? "extension" : "preview"))) groups=\(routeGroups.groups.count) apps=\(routeGroups.rules.count) passwordless=\(proxyPermission) recoveryPending=\(recoveryPending)")
+    }
+
+    func setStartAtLogin(_ enable: Bool) {
+        do {
+            if enable {
+                try SMAppService.mainApp.register()
+            } else if SMAppService.mainApp.status != .notRegistered {
+                try SMAppService.mainApp.unregister()
+            }
+            startAtLogin = enable
+            UserDefaults.standard.set(enable, forKey: "startRulesAtLogin")
+            error = enable && SMAppService.mainApp.status == .requiresApproval
+                ? "Разреши запуск SplitLane в настройках macOS, в разделе «Объекты входа»." : nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func startIfRequested() {
+        guard isProxyMode, startAtLogin, SMAppService.mainApp.status == .enabled,
+              hasRules, !busy, !recoveryPending else { return }
+        startLocal()
     }
 
     func refresh() async {
@@ -220,6 +245,7 @@ final class Router: ObservableObject {
     private func startLocal() {
         busy = true
         error = nil
+        let additionalRoutes = routeGroups.groups.filter { $0.apps.isEmpty && $0.route.hasDestinations }.map(\.route)
         let savedRules = routeGroups.rules
         let useProxy = isProxyMode
         let systemTimeZone = self.systemTimeZone
@@ -235,6 +261,8 @@ final class Router: ObservableObject {
             defer {
                 process.endActivity(activity)
                 tun = nil
+                networkWarning = nil
+                activeExternalTunnels = []
                 enabled = false
                 preparingPermission = false
                 proxyPermission = ProxyPermission.isInstalled
@@ -245,7 +273,7 @@ final class Router: ObservableObject {
             do {
                 let configuration = try await Task.detached(priority: .userInitiated) { () -> LocalRoutingConfiguration in
                     if useProxy {
-                        let proxy = try ProxyRoutingConfiguration.make(rules: savedRules)
+                        let proxy = try ProxyRoutingConfiguration.make(rules: savedRules, additionalRoutes: additionalRoutes)
                         guard let engine = Bundle.main.url(forAuxiliaryExecutable: "sing-box") else {
                             throw TunConfiguration.failure("В сборке отсутствует сетевой движок.")
                         }
@@ -277,6 +305,10 @@ final class Router: ObservableObject {
                     }
                     if !session.stopping {
                         let ready = session.isReady
+                        let active = session.activeExternalTunnels
+                        if active != activeExternalTunnels { activeExternalTunnels = active }
+                        let warning = session.networkWarning
+                        if warning != networkWarning { networkWarning = warning }
                         if enabled != ready {
                             enabled = ready
                             SplitLaneLog.notice("router", ready ? "Routing rules active" : "Waiting for active connection")

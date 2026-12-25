@@ -6,6 +6,7 @@ struct PacketRoutingRule: Codable, Equatable, Sendable {
     let blockUDP: Bool
     let relayID: UUID?
     var existingInterface: String? = nil
+    var externalOwner: String? = nil
 }
 
 struct PacketBypassEndpoint: Hashable, Comparable, Sendable {
@@ -204,4 +205,10 @@ enum PacketRoutingConfiguration {
         }
         return tunnels.sorted()
     }
+}
+
+struct PacketManifest: Codable {
+    let apps: [PacketRoutingRule]
+    let policies: [NetworkPolicy]
+    let hasApps: Bool
 }

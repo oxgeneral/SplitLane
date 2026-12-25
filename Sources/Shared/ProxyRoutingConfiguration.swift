@@ -7,6 +7,8 @@ struct ProxyRoutingConfiguration: Sendable {
         #"/com\.apple\.WebKit\.Networking\.xpc/Contents/MacOS/com\.apple\.WebKit\.Networking$"#
     let data: Data
     let packetRules: [PacketRoutingRule]
+    let policies: [NetworkPolicy]
+    let hasApps: Bool
 
     static func checkOwnerLookup(engine: URL) throws {
         let output = try runCommand(engine.path, ["check-owner"])
@@ -16,8 +18,8 @@ struct ProxyRoutingConfiguration: Sendable {
         SplitLaneLog.info("session", "Proxy TCP and UDP owner checks passed")
     }
 
-    static func make(rules apps: [AppRule]) throws -> ProxyRoutingConfiguration {
-        guard !apps.isEmpty else { throw TunConfiguration.failure("Сначала добавь хотя бы одно правило.") }
+    static func make(rules apps: [AppRule], additionalRoutes: [Route] = []) throws -> ProxyRoutingConfiguration {
+        guard !apps.isEmpty || additionalRoutes.contains(where: \.hasDestinations) else { throw TunConfiguration.failure("Сначала добавь хотя бы одно правило.") }
         var outbounds: [[String: Any]] = [["type": "direct", "tag": "system"]]
         var dns: [[String: Any]] = [["type": "local", "tag": "system-dns"]]
         var endpoints: [[String: Any]] = []
@@ -29,10 +31,76 @@ struct ProxyRoutingConfiguration: Sendable {
         var packetRules: [PacketRoutingRule] = []
         var relayUsers: [[String: String]] = []
 
-        for (index, app) in apps.sorted(by: { $0.path.count > $1.path.count }).enumerated() {
+        let sorted = apps.sorted(by: { $0.path.count > $1.path.count })
+        var seen = Set<Route>()
+        let routes = (sorted.map(\.route) + additionalRoutes).filter { seen.insert($0).inserted }
+        let policies = try Route.policies(for: routes, includeProviders: true)
+        let policyRoutes = routes.filter(\.needsNetworkPolicy)
+        let policiesByRoute = Dictionary(uniqueKeysWithValues: zip(policyRoutes, policies))
+        var zones: [(name: String, server: String)] = []
+        var resolvers: [Route: String] = [:]
+        for (index, route) in routes.enumerated() where route.supportsNetworkPolicy {
+            let tag = "app-\(index)"
+            let binding: String
+            switch route.kind {
+            case .direct: binding = route.target
+            case .vpn: binding = "splitlane-vpn-service:" + route.target
+            case .vpnApp:
+                binding = "splitlane-vpn:" + vpnApplicationProviderIDs(bundleID: route.target).sorted().joined(separator: "|")
+            default: binding = "splitlane-external:" + route.target
+            }
+            routeTags[route] = tag
+            outbounds.append(["type": "direct", "tag": tag, "bind_interface": binding])
+            let dnsTag = "dns-\(tag)"
+            if let policy = policiesByRoute[route] {
+                if policy.resolveNames {
+                    dns.append(["type": "udp", "tag": dnsTag, "server": "127.0.0.1", "server_port": policy.port])
+                }
+                // Match host exceptions before app rules, including requests from the local proxy.
+                let ips = policy.hosts.compactMap(NetworkPolicy.ip).map { $0 + ($0.contains(":") ? "/128" : "/32") }
+                if !ips.isEmpty {
+                    rules.append(["inbound": proxyTag, "ip_cidr": ips, "action": "route", "outbound": tag])
+                }
+                if !policy.domains.isEmpty {
+                    rules.append(["inbound": proxyTag, "domain": policy.domains, "action": "resolve",
+                                  "server": dnsTag, "disable_cache": true])
+                    rules.append(["inbound": proxyTag, "domain": policy.domains, "action": "route", "outbound": tag])
+                }
+                zones += policy.zones.map { ($0, dnsTag) }
+            } else if route.dns == nil {
+                if route.kind == .direct {
+                    dns.append(["type": "local", "tag": dnsTag, "bind_interface": route.target, "udp_fragment": true])
+                } else {
+                    // Preserve existing groups' encrypted DNS until the user selects a resolver.
+                    dns.append(["type": "https", "tag": dnsTag, "server": "1.1.1.1", "detour": tag,
+                                "tls": ["enabled": true, "server_name": "cloudflare-dns.com"]])
+                }
+            }
+            resolvers[route] = route.dns == .system ? "system-dns" : dnsTag
+        }
+        // A more specific zone wins. Never re-resolve a protected name with an app's public resolver.
+        let suffixes = zones.map(\.name)
+        var earlier: [String] = []
+        for zone in zones.sorted(by: { $0.name.count > $1.name.count }) {
+            var match: [String: Any] = ["inbound": proxyTag, "domain_suffix": zone.name]
+            if !earlier.isEmpty {
+                match = ["type": "logical", "mode": "and", "rules": [match, ["domain_suffix": earlier, "invert": true]]]
+            }
+            match["action"] = "resolve"
+            match["disable_cache"] = true
+            match["server"] = zone.server
+            rules.append(match)
+            earlier.append(zone.name)
+        }
+
+        for app in sorted {
             let path = try canonicalAppBundlePath(for: app.path, name: app.name)
             let pattern = "^" + NSRegularExpression.escapedPattern(for: path) + "/"
-            var tag = "app-\(index)"
+            guard let routeIndex = routes.firstIndex(of: app.route) else {
+                throw TunConfiguration.failure("Не удалось определить выход группы.")
+            }
+            var tag = "app-\(routeIndex)"
+            let newRoute = routeTags[app.route] == nil
             if let existing = routeTags[app.route] {
                 tag = existing
             } else if app.route.kind == .wireguard {
@@ -49,18 +117,7 @@ struct ProxyRoutingConfiguration: Sendable {
                     endpoints.append(profile.endpoint)
                     dns.append(["type": "udp", "tag": "dns-\(tag)", "server": profile.dns, "detour": tag])
                 }
-            } else if app.route.kind == .vpn {
-                outbounds.append(["type": "direct", "tag": tag, "bind_interface": "splitlane-vpn-service:" + app.route.target])
-                dns.append(["type": "https", "tag": "dns-\(tag)", "server": "1.1.1.1", "detour": tag,
-                            "tls": ["enabled": true, "server_name": "cloudflare-dns.com"]])
-            } else if app.route.kind == .vpnApp {
-                let providers = vpnApplicationProviderIDs(bundleID: app.route.target).sorted()
-                let dnsTag = "dns-\(tag)"
-                outbounds.append(["type": "direct", "tag": tag,
-                                  "bind_interface": "splitlane-vpn:" + providers.joined(separator: "|")])
-                // shortcut: encrypted public DNS until the selected VPN's resolver can be tracked per connection.
-                dns.append(["type": "https", "tag": dnsTag, "server": "1.1.1.1", "detour": tag,
-                            "tls": ["enabled": true, "server_name": "cloudflare-dns.com"]])
+                resolvers[app.route] = "dns-\(tag)"
             } else if app.route.kind == .amnezia {
                 outbounds.append(["type": "http", "tag": tag, "server": "127.0.0.1", "server_port": 1,
                                   "bind_interface": "splitlane-amnezia"])
@@ -68,9 +125,13 @@ struct ProxyRoutingConfiguration: Sendable {
                 var outbound = try TunConfiguration.makeOutbound(for: app)
                 outbound["tag"] = tag
                 outbounds.append(outbound)
-                if app.route.kind == .direct {
-                    dns.append(["type": "local", "tag": "dns-\(tag)", "bind_interface": app.route.target,
-                                "udp_fragment": true])
+            }
+            if newRoute && !app.route.supportsNetworkPolicy {
+                if app.route.dns == .system { resolvers[app.route] = "system-dns" }
+                if app.route.dns == .custom, let server = app.route.dnsServers?.first {
+                    let custom = "custom-\(routeIndex)"
+                    dns.append(["type": "tcp", "tag": custom, "server": server, "detour": tag])
+                    resolvers[app.route] = custom
                 }
             }
             routeTags[app.route] = tag
@@ -86,15 +147,22 @@ struct ProxyRoutingConfiguration: Sendable {
                 default: existingInterface = nil
                 }
                 packetRules.append(PacketRoutingRule(path: path, blockUDP: app.blocksUDPInProxyMode,
-                                                     relayID: relayID, existingInterface: existingInterface))
+                                                     relayID: relayID, existingInterface: existingInterface,
+                                                     externalOwner: app.route.kind == .externalVPN ? app.route.target : nil))
                 rules.append(["inbound": PacketRoutingConfiguration.relayTag, "auth_user": user,
                               "action": "route", "outbound": tag])
             } else if app.blocksUDPInProxyMode {
                 packetRules.append(PacketRoutingRule(path: path, blockUDP: true, relayID: nil))
             }
-            if [.wireguard, .vpnApp, .vpn, .direct].contains(app.route.kind) {
-                rules.append(["inbound": proxyTag, "process_path_regex": pattern, "user_id": userID,
-                              "action": "resolve", "server": "dns-\(tag)"])
+            if let resolver = resolvers[app.route] {
+                var match: [String: Any] = ["inbound": proxyTag, "process_path_regex": pattern, "user_id": userID]
+                if !suffixes.isEmpty {
+                    match = ["type": "logical", "mode": "and", "rules": [match, ["domain_suffix": suffixes, "invert": true]]]
+                }
+                match["action"] = "resolve"
+                match["server"] = resolver
+                if app.route.usesResolver { match["disable_cache"] = true }
+                rules.append(match)
             }
             rules.append(["inbound": proxyTag, "process_path_regex": pattern, "user_id": userID,
                           "action": "route", "outbound": tag])
@@ -122,6 +190,6 @@ struct ProxyRoutingConfiguration: Sendable {
             "route": ["rules": rules, "final": "system", "default_domain_resolver": "system-dns"]
         ]
         return ProxyRoutingConfiguration(data: try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]),
-                                         packetRules: packetRules)
+                                         packetRules: packetRules, policies: policies, hasApps: !apps.isEmpty)
     }
 }

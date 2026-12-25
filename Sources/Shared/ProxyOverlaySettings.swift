@@ -5,10 +5,11 @@ enum ProxyOverlaySettings {
     static let stopProxyMarker = "stop-proxy"
     static let lock = "/var/run/local.splitlane.lock"
     static let proxyJournal = URL(fileURLWithPath: "/var/db/local.splitlane.proxy-restore.plist")
+    static let hostJournal = URL(fileURLWithPath: "/var/db/local.splitlane.hosts.json")
     static let packetJournal = URL(fileURLWithPath: "/var/db/local.splitlane.pf-token")
 
     static var recoveryPending: Bool {
-        [proxyJournal.path, packetJournal.path, SystemTimeZoneCommand.journal].contains {
+        [proxyJournal.path, packetJournal.path, hostJournal.path, SystemTimeZoneCommand.journal].contains {
             FileManager.default.fileExists(atPath: $0)
         }
     }

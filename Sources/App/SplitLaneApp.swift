@@ -49,6 +49,7 @@ private final class SplitLaneDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
 
+        router.startIfRequested()
         panel.behavior = .semitransient
         Task {
             for _ in 0..<20 {
@@ -244,6 +245,7 @@ struct RoutesView: View {
             GroupEditor(group: group, editing: router.routeGroups.groups.contains { $0.id == group.id }, save: router.save,
                         networksLoaded: networks.loaded,
                         interfaces: networks.interfaces, vpns: networks.vpns, vpnApps: networks.vpnApps,
+                        externalTunnels: networks.externalTunnels,
                         connectedVPNApps: networks.connectedVPNApps, connectedVPNProfiles: networks.connectedProfiles,
                         supportsWireGuard: router.isProxyMode,
                         supportsAmnezia: !router.canRoute || (router.isProxyMode &&
@@ -355,7 +357,11 @@ struct RoutesView: View {
                         }
                         .font(.caption)
                     }
-                    if router.isProxyMode {
+                    if group.route.hasDestinations {
+                        Label("Весь Mac · адресов \(group.route.destinations?.count ?? 0) · зон DNS \(group.route.dnsZones?.count ?? 0)",
+                              systemImage: "desktopcomputer").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if router.isProxyMode && !group.apps.isEmpty {
                         if group.usesTUNInProxyMode && group.blocksUDPInProxyMode {
                             Label("TUN · защита WebRTC", systemImage: "arrow.triangle.branch")
                                 .font(.caption)
@@ -520,7 +526,7 @@ struct RoutesView: View {
     private func routeSymbol(_ kind: RouteKind) -> String {
         switch kind {
         case .direct: "network"
-        case .vpn, .vpnApp, .wireguard, .amnezia: "lock.shield"
+        case .vpn, .vpnApp, .externalVPN, .wireguard, .amnezia: "lock.shield"
         case .http, .https, .socks5: "arrow.left.arrow.right"
         }
     }
@@ -543,6 +549,10 @@ struct RoutesView: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let warning = router.networkWarning {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             if let error = router.error {
                 Label {
                     Text(error)
@@ -569,6 +579,10 @@ struct RoutesView: View {
                         Divider()
                     }
                     if router.isProxyMode {
+                        Toggle("Запускать при входе и включать правила при старте", isOn: Binding(
+                            get: { router.startAtLogin }, set: { router.setStartAtLogin($0) }
+                        ))
+                        .disabled(router.busy)
                         Button(router.proxyPermission ? "Отозвать разрешение на запуск без пароля…" :
                                    "Разрешить включение правил без пароля…") {
                             router.setProxyPermission(!router.proxyPermission)
@@ -611,7 +625,7 @@ struct RoutesView: View {
                     Button("Восстановить сеть") { router.recoverLocalNetwork() }
                         .buttonStyle(.borderedProminent)
                         .disabled(router.busy)
-                } else if router.canRoute && (router.wantsRouting || router.hasAssignedApps) {
+                } else if router.canRoute && (router.wantsRouting || router.hasRules) {
                     Button(router.wantsRouting ? "Выключить правила" : router.startTitle) {
                         router.toggle()
                     }
@@ -629,7 +643,7 @@ struct RoutesView: View {
                      : "Правила действуют для новых соединений. Уже открытые соединения могут сохранить прежний выход.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if router.isProxyMode && !hasEnabledRouting && router.hasAssignedApps &&
+            } else if router.isProxyMode && !hasEnabledRouting && router.hasRules &&
                         !router.busy && !router.wantsRouting && router.error == nil {
                 Text("При включении правил macOS может запросить пароль администратора для временной настройки сети.")
                     .font(.caption)
@@ -645,6 +659,14 @@ struct RoutesView: View {
             return (network?.name ?? route.target,
                     networks.loaded && network == nil ? "Сеть недоступна" : "Напрямую",
                     networks.loaded && network == nil)
+        case .externalVPN:
+            let choices = router.wantsRouting ? router.activeExternalTunnels : networks.externalTunnels
+            let tunnel = choices.first { $0.id == route.target && !$0.interface.isEmpty }
+            if tunnel == nil && !router.wantsRouting {
+                return (URL(fileURLWithPath: route.target).lastPathComponent, "Внешний VPN · проверка при включении", false)
+            }
+            return (URL(fileURLWithPath: route.target).lastPathComponent,
+                    tunnel.map { "Внешний VPN · \($0.interface)" } ?? "Внешний VPN отключён", tunnel == nil)
         case .vpnApp, .vpn:
             let application = route.kind == .vpnApp
             let choices = application ? networks.vpnApps : networks.vpns
@@ -672,6 +694,7 @@ private struct NetworkChoices: Equatable, Sendable {
     var interfaces: [NetworkChoice] = []
     var vpns: [NetworkChoice] = []
     var vpnApps: [NetworkChoice] = []
+    var externalTunnels: [ExternalTunnel] = []
     var connectedProfiles: Set<String> = []
     var connectedVPNApps: Set<String> = []
     var systemNetwork: String?
@@ -692,6 +715,7 @@ private struct NetworkChoices: Equatable, Sendable {
                                                            profileInterfaces: profileInterfaces,
                                                            appInterfaces: appInterfaces)
         return NetworkChoices(loaded: true, interfaces: interfaces, vpns: vpns, vpnApps: vpnApps,
+                              externalTunnels: ExternalTunnel.choices(),
                               connectedProfiles: Set(profileInterfaces.keys), connectedVPNApps: Set(appInterfaces.keys),
                               systemNetwork: systemNetwork, amneziaReady: amneziaRelayReady())
     }

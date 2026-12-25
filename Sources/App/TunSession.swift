@@ -26,6 +26,16 @@ final class TunSession {
 
     var isRunning: Bool { process.isRunning }
     var isReady: Bool { FileManager.default.fileExists(atPath: ready.path) }
+    var activeExternalTunnels: [ExternalTunnel] {
+        let path = ready.deletingLastPathComponent().appendingPathComponent(ExternalBinding.filename)
+        guard let data = try? Data(contentsOf: path), let leases = try? JSONDecoder().decode([ExternalBinding].self, from: data) else { return [] }
+        return leases.map { ExternalTunnel(id: $0.owner, interface: $0.interface) }
+    }
+    var networkWarning: String? {
+        let path = ready.deletingLastPathComponent().appendingPathComponent("network-warning")
+        guard let message = try? String(contentsOf: path, encoding: .utf8), !message.isEmpty else { return nil }
+        return message
+    }
     var stopping: Bool { wantsStop }
 
     init(configuration: LocalRoutingConfiguration, timeZone: String?) throws {
@@ -66,9 +76,11 @@ final class TunSession {
                       let helperSHA = bundle.object(forInfoDictionaryKey: "SplitLaneProxyOverlaySHA") as? String else {
                     throw TunConfiguration.failure("В сборке отсутствует настройка системного прокси.")
                 }
-                let protected = !configuration.packetRules.isEmpty
+                let protected = !configuration.packetRules.isEmpty || !configuration.policies.isEmpty
                 if protected {
-                    let paths = try JSONEncoder().encode(configuration.packetRules)
+                    let paths = try JSONEncoder().encode(PacketManifest(apps: configuration.packetRules,
+                                                                      policies: configuration.policies,
+                                                                      hasApps: configuration.hasApps))
                     guard FileManager.default.createFile(atPath: directory.appendingPathComponent(PacketRoutingConfiguration.manifest).path,
                                                          contents: paths, attributes: [.posixPermissions: 0o600]) else {
                         throw TunConfiguration.failure("Не удалось сохранить правила перехвата трафика.")
@@ -76,6 +88,9 @@ final class TunSession {
                 }
                 let child = Process()
                 child.executableURL = URL(fileURLWithPath: "/bin/bash")
+                var environment = ProcessInfo.processInfo.environment
+                environment["SPLITLANE_BINDINGS"] = ready.deletingLastPathComponent().appendingPathComponent(ExternalBinding.filename).path
+                child.environment = environment
                 child.arguments = ["-c", try Self.worker("run-engine"), "splitlane",
                                    engine.path, configURL.path, lease.path, String(getpid())]
                 let engineLog = SplitLaneLog.openAppendHandle(for: .proxyEngine)

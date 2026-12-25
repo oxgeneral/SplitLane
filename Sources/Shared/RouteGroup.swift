@@ -17,7 +17,7 @@ struct RouteGroup: Identifiable, Codable, Equatable, Sendable {
     var timeZoneIdentifier: String?
 
     var blocksUDPInProxyMode: Bool { blockUDP != false }
-    var usesTUNInProxyMode: Bool { useTUN != false }
+    var usesTUNInProxyMode: Bool { route.kind == .externalVPN || useTUN != false }
 }
 
 struct RouteGroups: Codable, Equatable, Sendable {
@@ -96,6 +96,7 @@ struct RouteGroups: Codable, Equatable, Sendable {
                   ($0.route.proxyCredentialID == nil || $0.route.proxyCredentialID == $0.id) }) else {
             throw TunConfiguration.failure("Проверь выходы сетевых групп.")
         }
+        _ = try Route.policies(for: groups.map(\.route))
         try RuleConfiguration.validate(rules)
     }
 }

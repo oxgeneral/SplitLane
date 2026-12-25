@@ -141,6 +141,9 @@ func (r *vpnResolver) resolve(target string, service bool) int {
 }
 
 func splitLaneBindInterface(finder control.InterfaceFinder, name string) control.Func {
+	if owner, ok := strings.CutPrefix(name, "splitlane-external:"); ok {
+		return splitLaneVPNControl(owner, true, externalInterface)
+	}
 	if serviceID, ok := strings.CutPrefix(name, "splitlane-vpn-service:"); ok {
 		return splitLaneVPNControl(serviceID, true, resolveSplitLaneVPN)
 	}

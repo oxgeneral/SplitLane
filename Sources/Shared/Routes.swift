@@ -4,7 +4,7 @@ import Network
 import SystemConfiguration
 
 enum RouteKind: String, Codable, CaseIterable, Identifiable, Sendable {
-    case direct, vpn, vpnApp, amnezia, wireguard, socks5, http, https
+    case direct, vpn, vpnApp, externalVPN, amnezia, wireguard, socks5, http, https
 
     var id: Self { self }
     var isProxy: Bool { self == .socks5 || self == .http || self == .https }
@@ -13,6 +13,7 @@ enum RouteKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .direct: "Напрямую"
         case .vpn: "Активный VPN macOS"
         case .vpnApp: "Приложение VPN"
+        case .externalVPN: "Внешний VPN"
         case .amnezia: "AmneziaVPN"
         case .wireguard: "Отдельный WireGuard"
         case .socks5: "SOCKS5"
@@ -28,6 +29,42 @@ struct Route: Codable, Hashable, Sendable {
     var port = ""
     var interface: String?
     var proxyCredentialID: UUID?
+    var dns: GroupDNS?
+    var dnsServers: [String]?
+    var macWide: Bool?
+    var destinations: [String]?
+    var dnsZones: [String]?
+
+    var hasDestinations: Bool { destinations?.isEmpty == false || dnsZones?.isEmpty == false }
+    var supportsNetworkPolicy: Bool { [.direct, .vpn, .vpnApp, .externalVPN].contains(kind) }
+    var usesResolver: Bool { dns == .custom || dns == .connection || (kind == .externalVPN && dns != .system) }
+
+    var needsNetworkPolicy: Bool { supportsNetworkPolicy && (hasDestinations || usesResolver || kind == .externalVPN) }
+
+    func policy(port: UInt16, includeProviders: Bool) throws -> NetworkPolicy? {
+        guard needsNetworkPolicy else { return nil }
+        let exit: NetworkPolicy.Exit
+        switch kind {
+        case .direct: exit = .direct
+        case .vpn: exit = .profile
+        case .vpnApp: exit = .provider
+        default: exit = .external
+        }
+        return NetworkPolicy(exit: exit, target: target, port: port, servers: dns == .custom ? dnsServers ?? [] : [],
+                             resolveNames: dns != .system && (usesResolver || hasDestinations),
+                             providers: kind == .vpnApp && includeProviders ? vpnApplicationProviderIDs(bundleID: target).sorted() : [],
+                             hosts: destinations ?? [], zones: dnsZones ?? [])
+    }
+
+    static func policies(for routes: [Route], includeProviders: Bool = false) throws -> [NetworkPolicy] {
+        var policies: [NetworkPolicy] = []
+        for route in routes {
+            guard route.isValid, policies.count <= 32 else { throw TunConfiguration.failure("Проверь выходы и настройки DNS.") }
+            if let policy = try route.policy(port: NetworkPolicy.basePort + UInt16(policies.count), includeProviders: includeProviders) { policies.append(policy) }
+        }
+        try NetworkPolicy.validate(policies)
+        return policies
+    }
 
     var proxyEndpoint: NWEndpoint? {
         let host = target.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -43,7 +80,15 @@ struct Route: Codable, Hashable, Sendable {
 
     var isValid: Bool {
         guard proxyCredentialID == nil || kind.isProxy else { return false }
+        if dns == .custom {
+            guard let dnsServers, (1...8).contains(dnsServers.count), dnsServers.allSatisfy({ NetworkPolicy.ip($0) == $0 }),
+                  supportsNetworkPolicy || dnsServers.count == 1 else { return false }
+        } else if dnsServers?.isEmpty == false { return false }
+        guard !hasDestinations || macWide == true else { return false }
+        guard supportsNetworkPolicy || (!hasDestinations && dns != .connection) else { return false }
+        if dns == .system && (dnsZones?.isEmpty == false || destinations?.contains(where: { NetworkPolicy.ip($0) == nil }) == true) { return false }
         switch kind {
+        case .externalVPN: return target.hasPrefix("/") && !target.contains("\0")
         case .direct, .vpn, .vpnApp: return !target.isEmpty
         case .amnezia: return target.isEmpty && port.isEmpty && interface == nil
         case .wireguard: return target.hasPrefix("/") && !(interface ?? "").isEmpty
@@ -65,7 +110,7 @@ struct AppRule: Identifiable, Codable, Equatable, Sendable {
     var blocksUDPInExtension: Bool { blockUDP != false }
     // Proxy mode defaults to TUN capture and UDP blocking.
     var blocksUDPInProxyMode: Bool { blockUDP != false }
-    var usesTUNInProxyMode: Bool { useTUN != false }
+    var usesTUNInProxyMode: Bool { route.kind == .externalVPN || useTUN != false }
 
     static func match(signingID: String, executablePath: String?, rules: [AppRule]) -> AppRule? {
         if let executablePath {
@@ -144,7 +189,10 @@ private func vpnProviders(in url: URL) -> Set<String> {
 }
 
 func vpnApplicationInterfaces(bundleID: String) -> Set<String> {
-    let providers = vpnApplicationProviderIDs(bundleID: bundleID)
+    vpnProviderInterfaces(vpnApplicationProviderIDs(bundleID: bundleID))
+}
+
+func vpnProviderInterfaces(_ providers: Set<String>) -> Set<String> {
     guard !providers.isEmpty else { return [] }
     return Set(vpnServices().compactMap { service -> String? in
         guard let provider = service.provider, providers.contains(provider) else { return nil }
@@ -191,7 +239,7 @@ func vpnInterface(profileID: String) -> String? {
 func tcpParameters(for route: Route, interfaces: [NWInterface]) -> NWParameters? {
     let parameters = NWParameters.tcp
     switch route.kind {
-    case .wireguard, .amnezia:
+    case .wireguard, .amnezia, .externalVPN:
         return nil
     case .direct, .vpn, .vpnApp:
         let interfaceName: String?
